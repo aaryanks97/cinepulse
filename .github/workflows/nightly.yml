@@ -1,11 +1,23 @@
-name: nightly-refresh
+name: nightly-refresh-and-deploy
 on:
   schedule:
     - cron: "30 20 * * *"   # 02:00 IST
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["cinepulse.db", "cinepulse/**", "cli.py", ".github/workflows/nightly.yml"]
+
+permissions:
+  contents: write   # lets the job commit the updated database back to the repo
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
 
 jobs:
-  refresh:
+  build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -14,20 +26,37 @@ jobs:
           python-version: "3.12"
           cache: pip
       - run: pip install -r requirements.txt
-      - name: Restore DB
-        uses: actions/cache@v4
-        with:
-          path: cinepulse.db
-          key: cinepulse-db-${{ github.run_id }}
-          restore-keys: cinepulse-db-
-      - name: Ingest, draft reviews, auto-approve clean ones, build site
+
+      # Only the scheduled/manual runs pull new titles. A push just rebuilds the site.
+      - name: Refresh data and draft reviews
+        if: github.event_name != 'push'
         env:
           TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
           OMDB_API_KEY: ${{ secrets.OMDB_API_KEY }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: python cli.py refresh --limit 10 --auto-approve
+
+      - name: Build site
+        run: python cli.py build
+
+      - name: Save database back to the repo
+        if: github.event_name != 'push'
         run: |
-          python cli.py refresh --auto-approve
-          python cli.py build
+          git config user.name "cinepulse-bot"
+          git config user.email "cinepulse-bot@users.noreply.github.com"
+          git add cinepulse.db
+          git diff --cached --quiet || (git commit -m "Nightly data update [skip ci]" && git push)
+
       - uses: actions/upload-pages-artifact@v3
         with:
           path: dist
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
